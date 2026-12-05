@@ -1,0 +1,7 @@
+
+*.a26
+__pycache__/
+*.py[cod]
+*.nbi
+*.nbc
+.venv/

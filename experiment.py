@@ -1,100 +1,75 @@
-from cpu import CPU6507
-from bus import Atari2600Bus, RIOT, Cartridge
-from pathlib import Path
-from tia import TIA
+"""Headless ROM runner with full machine synchronisation.
 
-ROM_PATH = Path("PM.a26")
-LOG_PATH = Path("Output.log")
-cyc = 100000
+Unlike experiment_no_print.py, every instruction is followed by TIA and RIOT
+ticks (Machine.step()), so this runner exercises the same path as the GUI but
+without opening a window.  It prints a compact state line every N instructions.
+
+Example:
+    python experiment.py PM.a26 --steps 100000 --interval 10000
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from pytari.core import I_A, I_BS, I_CYC, I_FRAME, I_HALT, I_P, I_PC, I_SCANLINE, I_SP, I_X, I_Y, Machine
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Run an A26 ROM headlessly with full TIA/RIOT sync.")
+    parser.add_argument("rom", type=Path, help="path to the .a26 ROM")
+    parser.add_argument("--steps", type=int, default=100_000,
+                        help="maximum instructions to execute (default: 100000)")
+    parser.add_argument("-n", "--interval", type=int, default=10_000,
+                        help="print state every N instructions (default: 10000)")
+    args = parser.parse_args(argv)
+    if args.steps < 0:
+        parser.error("--steps must not be negative")
+    if args.interval < 1:
+        parser.error("--interval must be positive")
+    return args
 
 
 def load_rom(path: Path) -> bytes:
-    if not path.exists():
-        raise FileNotFoundError(f"ROM not found: {path}")
+    if not path.is_file():
+        raise SystemExit(f"ROM not found: {path}")
     data = path.read_bytes()
-    if len(data) != 4096:
-        raise ValueError(f"Expected 4KB ROM, got {len(data)} bytes")
+    if not data:
+        raise SystemExit(f"ROM is empty: {path}")
     return data
 
 
-def main():
-    # Clear log
-    with open(LOG_PATH, "w") as log:
-        log.write("")
+def format_state(step: int, m: Machine) -> str:
+    s = m.st
+    return (
+        f"[{step:>8}] PC=${int(s[I_PC]):04X} "
+        f"A=${int(s[I_A]):02X} X=${int(s[I_X]):02X} Y=${int(s[I_Y]):02X} "
+        f"P={int(s[I_P]):08b} SP=${int(s[I_SP]):02X} CYC={int(s[I_CYC])} "
+        f"scanline={int(s[I_SCANLINE])} frame={int(s[I_FRAME])}"
+    )
 
-    def log_print(*args):
-        with open(LOG_PATH, "a") as log:
-            log.write(" ".join(str(a) for a in args) + "\n")
 
-    rom = load_rom(ROM_PATH)
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    rom = load_rom(args.rom)
+    m = Machine(rom)
+    m.reset()
 
-    cart = Cartridge(rom)
-    tia = TIA()
-    riot = RIOT()
-    bus = Atari2600Bus(cart, tia, riot)
-    cpu = CPU6507(bus)
+    print(f"ROM: {args.rom} ({len(rom)} bytes, bankswitch scheme {int(m.st[I_BS])})")
+    print(f"Reset PC: ${int(m.st[I_PC]):04X}")
+    print("Running with full CPU/TIA/RIOT sync ...")
 
-    # --- Optional: stack tracing ---
-    original_write = bus.write
-    def traced_write(address, value):
-        if 0x0100 <= (address & 0x1FFF) <= 0x01FF:
-            log_print(f"  *** STACK WRITE: addr=0x{address:04X} value=0x{value:02X} SP=0x{cpu.SP:02X}")
-        original_write(address, value)
-    bus.write = traced_write
-
-    original_read = bus.read
-    def traced_read(address):
-        value = original_read(address)
-        if 0x0100 <= (address & 0x1FFF) <= 0x01FF:
-            log_print(f"  *** STACK READ:  addr=0x{address:04X} value=0x{value:02X} SP=0x{cpu.SP:02X}")
-        return value
-    bus.read = traced_read
-
-    cpu.reset()
-
-    log_print("=== A26 + TIA DEBUG EXPERIMENT ===")
-    log_print(f"ROM: {ROM_PATH}")
-    log_print(f"Reset PC: {cpu.PC:04X}")
-    log_print("")
-
-    for step in range(cyc):
-
-        if cpu.halted:
-            log_print("CPU HALTED (BRK)")
+    executed = 0
+    for executed in range(1, args.steps + 1):
+        if m.st[I_HALT]:
             break
+        m.step()  # CPU instruction + matching TIA colour clocks + RIOT ticks
+        if executed % args.interval == 0 or m.st[I_HALT]:
+            print(format_state(executed, m))
 
-        pc_before = cpu.PC
-        opcode = original_read(cpu.PC)
-
-        cpu.step()   # This now advances TIA automatically
-
-        # Log instruction
-        log_print(f"[{step}] PC={pc_before:04X} OPCODE={opcode:02X}")
-        log_print(
-            f"    A={cpu.A:02X} "
-            f"X={cpu.X:02X} "
-            f"Y={cpu.Y:02X} "
-            f"P={cpu.P:08b} "
-            f"SP={cpu.SP:02X} "
-            f"PC={cpu.PC:04X} "
-            f"CYC={cpu.cycles}"
-        )
-
-        # --- TIA state snapshot ---
-        log_print(
-            f"    TIA: frame={tia.frame} "
-            f"scanline={tia.scanline} "
-            f"color_clock={tia.color_clock} "
-            f"VSYNC={int(tia.vsync)} "
-            f"VBLANK={int(tia.vblank)}"
-        )
-
-        # --- Frame boundary detection ---
-        if tia.frame_ready:
-            log_print(f"\n=== FRAME {tia.frame} COMPLETE ===\n")
-            tia.consume_frame()
-
-        log_print("")
+    if m.st[I_HALT]:
+        print(f"CPU halted (illegal opcode) at ${int(m.st[I_PC]):04X}.")
+    print(f"Stopped after {executed} instructions, {int(m.st[I_CYC])} cycles.")
 
 
 if __name__ == "__main__":
