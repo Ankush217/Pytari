@@ -96,7 +96,7 @@ raw images from 2 KiB to 256 KiB are accepted.
 
 ## Testing
 
-Unit tests (small hand-written programs plus a short Pac-Man frame regression):
+Unit tests (including both CPU implementations and a short Pac-Man frame regression):
 
 ```bash
 python -m unittest discover -s tests -v
@@ -123,15 +123,19 @@ experiment.py              headless runner with full sync
 experiment_no_print.py     headless runner with direct cpu_step()
 tests/test_core.py         core and Pac-Man frame unittest suite
 tests/test_app.py          frontend input mapping tests
+instruction_set.py         shared opcode bytes, addressing modes, and timing
 tools/gen_cpu.py           regenerates the CPU dispatch in pytari/core.py
 tools/klaus.py             Klaus functional test runner
-cpu.py, opcodes.py,        original educational implementation; kept as
-tia.py, bus.py             reference and as input to tools/gen_cpu.py
+cpu.py, opcodes.py         readable CPU decoder and instruction handlers
+tia.py, bus.py             educational TIA and bus implementations
 ```
 
-The generated `cpu_step` block in `pytari/core.py` comes from the legacy
-`opcodes.py` / `cpu.py` handlers; regenerate it with `python tools/gen_cpu.py`
-rather than hand-editing that block.
+Both CPU implementations use the opcode and timing table in `instruction_set.py`.
+The readable CPU decodes operands in `cpu.py` and runs one handler per
+mnemonic in `opcodes.py`. The Numba generator keeps a specialized dispatch for
+the fast core. After changing the table or generator, run
+`python tools/gen_cpu.py`; use `python tools/gen_cpu.py --check` to verify
+the generated blocks are current without writing to them.
 
 ## Limitations
 

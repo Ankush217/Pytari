@@ -5,72 +5,22 @@ compile it in nopython mode.  Run with: python tools/gen_cpu.py
 """
 from __future__ import annotations
 
-import ast
+import argparse
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
-C, Z, IFLAG, D, V, N = 1, 2, 4, 8, 64, 128
-
-READ_OPS = {
-    "LDA", "LDX", "LDY", "ADC", "SBC", "AND", "ORA", "EOR",
-    "CMP", "CPX", "CPY", "BIT",
-}
-STORE_OPS = {"STA", "STX", "STY"}
-RMW_OPS = {"ASL", "LSR", "ROL", "ROR", "INC", "DEC"}
-BRANCH_OPS = {"BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ"}
+from instruction_set import C, D, IFLAG, INSTRUCTIONS, N, RMW_OPS, V, Z
 
 
-def parse_handler(name: str):
-    if name.startswith("ill_"):
-        parts = name[4:].split("_")
-        op = parts[0].upper()
-        mode = "_".join(parts[1:]) if len(parts) > 1 else "IMP"
-    else:
-        parts = name.split("_")
-        op = parts[0].upper()
-        mode = "_".join(parts[1:]) if len(parts) > 1 else "IMP"
-    if mode == "a":
-        mode = "ACC"
-    mode = mode.upper()
-    if op in BRANCH_OPS and mode == "IMP":
-        mode = "REL"
-    return op, mode
-
-
-def build_table():
-    tree = ast.parse((ROOT / "opcodes.py").read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Opcodes")
-    cycles = {}
-    for node in cls.body:
-        if isinstance(node, ast.FunctionDef):
-            m = re.search(r"Total cycles:\s*(\d+)", ast.get_docstring(node) or "")
-            cycles[node.name] = int(m.group(1)) if m else 2
-    ctree = ast.parse((ROOT / "cpu.py").read_text())
-    cpu_cls = next(n for n in ctree.body if isinstance(n, ast.ClassDef) and n.name == "CPU6507")
-    init = next(n for n in cpu_cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
-    assign = next(n for n in ast.walk(init)
-                  if isinstance(n, ast.Assign)
-                  and isinstance(n.targets[0], ast.Attribute)
-                  and n.targets[0].attr == "opcode_table")
-    pairs = [(k.value, v.attr) for k, v in zip(assign.value.keys, assign.value.values)]
-    pairs.append((0x58, "cli"))
-    cycles["cli"] = 2
-    fix = {
-        "jmp_abs": 3, "lda_absx": 4, "lda_absy": 4, "sbc_absx": 4,
-        "ill_nop_absx": 4, "brk": 7, "rts": 6, "rti": 6,
-        "asl_zp": 5, "lsr_zp": 5, "rol_zp": 5, "ror_zp": 5,
-        "asl_abs": 6, "lsr_abs": 6, "rol_abs": 6, "ror_abs": 6,
-        "asl_absx": 7, "lsr_absx": 7, "rol_absx": 7, "ror_absx": 7,
-        "inc_zp": 5, "dec_zp": 5, "inc_abs": 6, "dec_abs": 6,
-        "inc_absx": 7, "dec_absx": 7,
-        "sta_zpx": 4, "sta_absx": 5, "sta_absy": 5, "sta_indx": 6, "sta_indy": 6,
-    }
-    cycles.update(fix)
-    for branch in ("bpl", "bmi", "bvc", "bvs", "bcc", "bcs", "bne", "beq"):
-        cycles[branch] = 2
-    return [(op, name, cycles.get(name, 2)) for op, name in sorted(pairs)]
+def opcode_label(spec):
+    # Preserve the labels used by core.OPCODE_TABLE and the generated comments.
+    prefix = "ill_" if spec.unofficial else ""
+    suffix = {"IMP": "", "REL": "", "ACC": "_a"}.get(spec.mode.name, "_" + spec.mode.name.lower())
+    return prefix + spec.mnemonic.lower() + suffix
 
 
 MODE_FETCHES = {
@@ -81,8 +31,7 @@ MODE_FETCHES = {
 }
 
 
-def mode_lines(mode, op):
-    is_read = op in READ_OPS
+def address_lines(mode, is_read):
     if mode in ("IMP", "ACC"):
         return [], "0"
     if mode == "IMM":
@@ -134,12 +83,17 @@ def mode_lines(mode, op):
     raise ValueError(mode)
 
 
+def operand_lines(spec):
+    mode = spec.mode.name
+    lines, penalty = address_lines(mode, spec.page_cross_read)
+    if spec.reads_operand and mode not in ("IMM", "ACC"):
+        lines.append("value = _bus_read(S, addr)")
+    return lines, penalty
+
+
 def op_lines(op, mode, cycles):
     lines = []
     timed_write = "_write_timed(S, addr, value, %d)" % (cycles - 1)
-    needs_operand = op in READ_OPS or op in RMW_OPS or op in {"ISC", "DCP"}
-    if needs_operand and mode not in ("IMM", "ACC"):
-        lines.append("value = _bus_read(S, addr)")
     if op == "LDA":
         lines += ["st[I_A] = value", "_set_zn(S, value)"]
     elif op == "LDX":
@@ -268,10 +222,11 @@ def op_lines(op, mode, cycles):
     return [ln for ln in lines if ln]
 
 
-def generate():
-    table = build_table()
+def generate(*, check=False):
+    table = INSTRUCTIONS
     table_src = "OPCODE_TABLE = (\n" + "".join(
-        "    (0x%02X, %r, %d),\n" % (op, name, cyc) for op, name, cyc in table
+        "    (0x%02X, %r, %d),\n" % (spec.opcode, opcode_label(spec), spec.cycles)
+        for spec in table
     ) + ")\n"
 
     lines = [
@@ -298,9 +253,11 @@ def generate():
         "    zp = 0",
         "    ptr = 0",
     ]
-    for op, name, cycles in table:
-        operation, mode = parse_handler(name)
-        mlines, pen = mode_lines(mode, operation)
+    for spec in table:
+        op, operation, mode, cycles, _ = spec
+        name = opcode_label(spec)
+        mode = mode.name
+        mlines, pen = operand_lines(spec)
         olines = op_lines(operation, mode, cycles)
         nfetch = MODE_FETCHES[mode]
         add = "%d - 1 - %d + %s" % (cycles, nfetch, pen)
@@ -310,9 +267,6 @@ def generate():
         ]
         for ln in mlines:
             block.append("        " + ln)
-        if operation in READ_OPS and mode != "IMM":
-            # mode_lines already added this for READ_OPS; avoid duplicate
-            pass
         for ln in olines:
             block.append("        " + ln)
         block.append("        _add_cycles(S, %s)" % add)
@@ -321,12 +275,25 @@ def generate():
     src = "\n".join(lines) + "\n"
 
     path = ROOT / "pytari" / "core.py"
-    text = path.read_text()
-    text = re.sub(r"OPCODE_TABLE = \(\n.*?\n\)\n", table_src, text, count=1, flags=re.S)
-    text = re.sub(r"(?:@njit\(cache=True\)\n)?def cpu_step\(S\):\n.*?(?=\n\nclass Machine:)", src.rstrip(), text, count=1, flags=re.S)
-    path.write_text(text)
-    print("generated %d opcodes" % len(table))
+    source = path.read_text()
+    updated, table_count = re.subn(r"OPCODE_TABLE = \(\n.*?\n\)\n", table_src, source, count=1, flags=re.S)
+    updated, step_count = re.subn(
+        r"(?:@njit\(cache=True\)\n)?def cpu_step\(S\):\n.*?(?=\n\nclass Machine:)",
+        src.rstrip(), updated, count=1, flags=re.S,
+    )
+    if table_count != 1 or step_count != 1:
+        raise SystemExit("could not find the generated CPU blocks")
+    if check:
+        if source != updated:
+            raise SystemExit("CPU dispatch is stale; run python tools/gen_cpu.py")
+        print("CPU dispatch is up to date (%d opcodes)" % len(table))
+    else:
+        if source != updated:
+            path.write_text(updated)
+        print("generated %d opcodes" % len(table))
 
 
 if __name__ == "__main__":
-    generate()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="verify without writing")
+    generate(check=parser.parse_args().check)
